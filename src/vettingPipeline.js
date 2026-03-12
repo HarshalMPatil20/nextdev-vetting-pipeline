@@ -1,104 +1,189 @@
-/**
- * VettingPipeline - Nextdev's engineer screening system
- *
- * Screens candidates through three stages: LinkedIn Analysis → Technical Screen → AI Interview.
- * Implement all methods below according to the README specifications.
- */
+// /**
+//  * VettingPipeline - Nextdev's engineer screening system
+//  *
+//  * Screens candidates through three stages: LinkedIn Analysis → Technical Screen → AI Interview.
+//  */
+
+const Candidate = require("./models/Candidate");
+const { STAGES, SCORE_WEIGHTS } = require("./constants/pipelineConstants");
+const { average, roundTwo } = require("./utils/scoreUtils");
+const { validateScore, ensureCandidate } = require("./utils/validationUtils");
+const { getNextStage } = require("./services/stageService");
+const matchCandidate = require("./services/matchingService");
+
 class VettingPipeline {
   constructor(options = {}) {
     this.candidates = [];
     this.scores = {};
     this.commitments = {};
     this.nextId = 0;
-    this.passingScore = options.passingScore || 60;
+    this.passingScore = options.passingScore ?? 60;
   }
 
-  /**
-   * Register a candidate for vetting.
-   * Takes { email, name, skills, rate, maxHours }.
-   * Returns a candidate ID.
-   * If a candidate with the same email already exists, update their profile and return the existing ID.
-   *
-   * @param {Object} candidate - Candidate profile
-   * @returns {number} candidateId
-   */
-  registerCandidate(candidate) {
-    throw new Error('Not implemented: registerCandidate');
+  /* -------------------------
+     Candidate Registration
+  -------------------------- */
+
+  registerCandidate(candidateData) {
+    const { email, name, skills, rate, maxHours } = candidateData;
+
+    const existing = this.candidates.find((c) => c.email === email);
+
+    if (existing) {
+      existing.name = name;
+      existing.skills = skills;
+      existing.rate = rate;
+      existing.maxHours = maxHours;
+      return existing.id;
+    }
+
+    const id = this.nextId++;
+
+    const candidate = new Candidate(id, email, name, skills, rate, maxHours);
+
+    this.candidates.push(candidate);
+
+    return id;
   }
 
-  /**
-   * Record a score (0-100) for a candidate at a given stage.
-   * Stages: 'linkedin', 'technical', 'interview'.
-   * Multiple scores per stage are allowed and averaged.
-   *
-   * @param {number} candidateId - The candidate's ID
-   * @param {string} stage - The vetting stage
-   * @param {number} score - Score between 0 and 100
-   * @returns {Object} { candidateId, stage, score, recorded: true }
-   */
+  /* -------------------------
+     Score Recording
+  -------------------------- */
+
   recordScore(candidateId, stage, score) {
-    throw new Error('Not implemented: recordScore');
+    const candidate = this.candidates.find((c) => c.id === candidateId);
+    ensureCandidate(candidate);
+
+    if (!STAGES.includes(stage) || stage === "vetted") {
+      throw new Error("Invalid stage");
+    }
+
+    validateScore(score);
+
+    if (!this.scores[candidateId]) {
+      this.scores[candidateId] = {
+        linkedin: [],
+        technical: [],
+        interview: [],
+      };
+    }
+
+    this.scores[candidateId][stage].push(score);
+
+    return { candidateId, stage, score, recorded: true };
   }
 
-  /**
-   * Advance a candidate to the next vetting stage if they meet the passing threshold.
-   * Stages: linkedin → technical → interview → vetted.
-   * Throws if score is too low.
-   *
-   * @param {number} candidateId - The candidate's ID
-   * @returns {string} The new stage name
-   */
+  /* -------------------------
+     Stage Advancement
+  -------------------------- */
+
   advanceStage(candidateId) {
-    throw new Error('Not implemented: advanceStage');
+    const candidate = this.candidates.find((c) => c.id === candidateId);
+    ensureCandidate(candidate);
+
+    if (candidate.stage === "vetted") {
+      return "vetted";
+    }
+
+    const stageScores = this.scores[candidateId]?.[candidate.stage];
+
+    if (!stageScores || stageScores.length === 0) {
+      throw new Error("No scores recorded for stage");
+    }
+
+    const avg = average(stageScores);
+
+    if (avg < this.passingScore) {
+      throw new Error("Score below passing threshold");
+    }
+
+    const nextStage = getNextStage(candidate.stage);
+
+    candidate.stage = nextStage;
+
+    return nextStage;
   }
 
-  /**
-   * Calculate a weighted vetting score across all completed stages.
-   * Weights: linkedin=0.2, technical=0.5, interview=0.3.
-   * Averages multiple scores per stage.
-   * If a stage has no scores, redistribute its weight proportionally.
-   * Return score rounded to 2 decimal places. Return 0 if no scores exist.
-   *
-   * @param {number} candidateId - The candidate's ID
-   * @returns {number} Weighted score
-   */
+  /* -------------------------
+     Vetting Score
+  -------------------------- */
+
   calculateVettingScore(candidateId) {
-    throw new Error('Not implemented: calculateVettingScore');
+    const candidateScores = this.scores[candidateId];
+    if (!candidateScores) return 0;
+
+    const averages = {};
+    let totalWeight = 0;
+
+    for (const stage in SCORE_WEIGHTS) {
+      const scores = candidateScores[stage];
+
+      if (scores && scores.length > 0) {
+        averages[stage] = average(scores);
+        totalWeight += SCORE_WEIGHTS[stage];
+      }
+    }
+
+    if (totalWeight === 0) return 0;
+
+    let finalScore = 0;
+
+    for (const stage in averages) {
+      const normalizedWeight = SCORE_WEIGHTS[stage] / totalWeight;
+      finalScore += averages[stage] * normalizedWeight;
+    }
+
+    return roundTwo(finalScore);
   }
 
-  /**
-   * Check if a vetted candidate matches a role.
-   * Requires: (a) candidate is 'vetted', (b) >= 70% skill coverage,
-   * (c) rate <= budget (skip if 'negotiable'), (d) available hours >= role hours.
-   *
-   * @param {number} candidateId - The candidate's ID
-   * @param {Object} role - { requiredSkills, budget, hoursNeeded }
-   * @returns {Object} { matched, score, details }
-   */
+  /* -------------------------
+     Role Matching
+  -------------------------- */
+
   matchToRole(candidateId, role) {
-    throw new Error('Not implemented: matchToRole');
+    const candidate = this.candidates.find((c) => c.id === candidateId);
+    ensureCandidate(candidate);
+
+    const score = this.calculateVettingScore(candidateId);
+
+    return matchCandidate(candidate, role, this.commitments, score);
   }
 
-  /**
-   * Return candidates ranked by average score for a stage, descending.
-   * Exclude candidates below the passing threshold.
-   *
-   * @param {string} stage - The vetting stage
-   * @returns {Array} [{ id, name, score }]
-   */
+  /* -------------------------
+     Leaderboard
+  -------------------------- */
+
   getLeaderboard(stage) {
-    throw new Error('Not implemented: getLeaderboard');
+    const results = [];
+
+    for (const candidate of this.candidates) {
+      const stageScores = this.scores[candidate.id]?.[stage];
+
+      if (!stageScores || stageScores.length === 0) continue;
+
+      const avg = average(stageScores);
+
+      if (avg < this.passingScore) continue;
+
+      results.push({
+        id: candidate.id,
+        name: candidate.name,
+        score: roundTwo(avg),
+      });
+    }
+
+    return results.sort((a, b) => b.score - a.score);
   }
 
-  /**
-   * Record hours committed to a project. Provided and working — do not modify.
-   *
-   * @param {number} candidateId - The candidate's ID
-   * @param {string} projectId - The project identifier
-   * @param {number} hours - Hours to commit
-   */
+  /* -------------------------
+     Project Commitments
+  -------------------------- */
+
   commitMatch(candidateId, projectId, hours) {
-    if (!this.commitments[candidateId]) this.commitments[candidateId] = [];
+    if (!this.commitments[candidateId]) {
+      this.commitments[candidateId] = [];
+    }
+
     this.commitments[candidateId].push({ projectId, hours });
   }
 }
